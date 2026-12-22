@@ -124,13 +124,26 @@ pub(crate) enum Clipboard {
 	WlDataControl(wayland::Clipboard),
 }
 
+#[cfg(feature = "wayland-data-control")]
+impl crate::Clipboard {
+	/// Use the Wayland clipboard belonging to a particular `wl_seat` name.
+	///
+	/// All reads, writes and clears target this seat. The name is resolved
+	/// on each operation. An unavailable seat or data-control protocol
+	/// returns an error without falling back to another seat or X11.
+	pub fn new_with_wayland_seat(name: &str) -> Result<Self, Error> {
+		let clipboard = wayland::Clipboard::new(Some(name.to_owned()))?;
+		Ok(Self { platform: Clipboard::WlDataControl(clipboard) })
+	}
+}
+
 impl Clipboard {
 	pub(crate) fn new() -> Result<Self, Error> {
 		#[cfg(feature = "wayland-data-control")]
 		{
 			if std::env::var_os("WAYLAND_DISPLAY").is_some() {
 				// Wayland is available
-				match wayland::Clipboard::new() {
+				match wayland::Clipboard::new(None) {
 					Ok(clipboard) => {
 						trace!("Successfully initialized the Wayland data control clipboard.");
 						return Ok(Self::WlDataControl(clipboard));

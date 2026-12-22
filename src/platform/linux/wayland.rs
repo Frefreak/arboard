@@ -25,7 +25,9 @@ const MIME_PNG: &str = "image/png";
 
 const MIME_URI: &str = "text/uri-list";
 
-pub(crate) struct Clipboard {}
+pub(crate) struct Clipboard {
+	seat: Option<String>,
+}
 
 impl TryInto<copy::ClipboardType> for LinuxClipboardKind {
 	type Error = Error;
@@ -75,11 +77,13 @@ fn handle_paste_error(e: paste::Error) -> Error {
 }
 
 fn handle_clipboard_read<T, F: FnOnce(Vec<u8>) -> Result<T, Error>>(
+	seat: Option<&str>,
 	selection: LinuxClipboardKind,
 	mime: paste::MimeType,
 	into_requested_data: F,
 ) -> Result<T, Error> {
-	let result = get_contents(selection.try_into()?, Seat::Unspecified, mime);
+	let seat = seat.map_or(Seat::Unspecified, Seat::Specific);
+	let result = get_contents(selection.try_into()?, seat, mime);
 	match result {
 		Ok((mut pipe, _)) => {
 			let mut buffer = vec![];
@@ -94,23 +98,39 @@ fn handle_clipboard_read<T, F: FnOnce(Vec<u8>) -> Result<T, Error>>(
 }
 
 impl Clipboard {
-	pub(crate) fn new() -> Result<Self, Error> {
+	pub(crate) fn new(seat: Option<String>) -> Result<Self, Error> {
 		// Check if it's possible to communicate with the wayland compositor
 		match is_primary_selection_supported() {
 			// We don't care if the primary clipboard is supported or not, `wl-clipboard-rs` will fail
 			// if not and we don't want to duplicate more of their logic.
-			Ok(_) => Ok(Self {}),
+			Ok(_) => Ok(Self { seat }),
 			Err(e) => Err(into_unknown(e)),
 		}
 	}
 
+	fn copy_seat(&self) -> copy::Seat {
+		self.seat.clone().map_or(copy::Seat::All, copy::Seat::Specific)
+	}
+
+	fn copy_options(
+		&self,
+		selection: LinuxClipboardKind,
+		wait: WaitConfig,
+	) -> Result<Options, Error> {
+		let mut opts = Options::new();
+		opts.seat(self.copy_seat());
+		opts.foreground(matches!(wait, WaitConfig::Forever));
+		opts.clipboard(selection.try_into()?);
+		Ok(opts)
+	}
+
 	pub(crate) fn clear(&mut self, selection: LinuxClipboardKind) -> Result<(), Error> {
 		let selection = selection.try_into()?;
-		copy::clear(selection, copy::Seat::All).map_err(handle_copy_error)
+		copy::clear(selection, self.copy_seat()).map_err(handle_copy_error)
 	}
 
 	pub(crate) fn get_text(&mut self, selection: LinuxClipboardKind) -> Result<String, Error> {
-		handle_clipboard_read(selection, paste::MimeType::Text, |contents| {
+		handle_clipboard_read(self.seat.as_deref(), selection, paste::MimeType::Text, |contents| {
 			String::from_utf8(contents).map_err(|_| Error::ConversionFailure)
 		})
 	}
@@ -122,9 +142,7 @@ impl Clipboard {
 		wait: WaitConfig,
 		exclude_from_history: bool,
 	) -> Result<(), Error> {
-		let mut opts = Options::new();
-		opts.foreground(matches!(wait, WaitConfig::Forever));
-		opts.clipboard(selection.try_into()?);
+		let opts = self.copy_options(selection, wait)?;
 
 		let mut sources = Vec::with_capacity(if exclude_from_history { 2 } else { 1 });
 
@@ -139,9 +157,12 @@ impl Clipboard {
 	}
 
 	pub(crate) fn get_html(&mut self, selection: LinuxClipboardKind) -> Result<String, Error> {
-		handle_clipboard_read(selection, paste::MimeType::Specific("text/html"), |contents| {
-			String::from_utf8(contents).map_err(|_| Error::ConversionFailure)
-		})
+		handle_clipboard_read(
+			self.seat.as_deref(),
+			selection,
+			paste::MimeType::Specific("text/html"),
+			|contents| String::from_utf8(contents).map_err(|_| Error::ConversionFailure),
+		)
 	}
 
 	pub(crate) fn set_html(
@@ -152,9 +173,7 @@ impl Clipboard {
 		wait: WaitConfig,
 		exclude_from_history: bool,
 	) -> Result<(), Error> {
-		let mut opts = Options::new();
-		opts.foreground(matches!(wait, WaitConfig::Forever));
-		opts.clipboard(selection.try_into()?);
+		let opts = self.copy_options(selection, wait)?;
 
 		let mut sources = {
 			let cap = [true, alt.is_some(), exclude_from_history]
@@ -188,20 +207,25 @@ impl Clipboard {
 	) -> Result<ImageData<'static>, Error> {
 		use std::io::Cursor;
 
-		handle_clipboard_read(selection, paste::MimeType::Specific(MIME_PNG), |buffer| {
-			let image = image::io::Reader::new(Cursor::new(buffer))
-				.with_guessed_format()
-				.map_err(|_| Error::ConversionFailure)?
-				.decode()
-				.map_err(|_| Error::ConversionFailure)?;
-			let image = image.into_rgba8();
+		handle_clipboard_read(
+			self.seat.as_deref(),
+			selection,
+			paste::MimeType::Specific(MIME_PNG),
+			|buffer| {
+				let image = image::io::Reader::new(Cursor::new(buffer))
+					.with_guessed_format()
+					.map_err(|_| Error::ConversionFailure)?
+					.decode()
+					.map_err(|_| Error::ConversionFailure)?;
+				let image = image.into_rgba8();
 
-			Ok(ImageData {
-				width: image.width() as usize,
-				height: image.height() as usize,
-				bytes: image.into_raw().into(),
-			})
-		})
+				Ok(ImageData {
+					width: image.width() as usize,
+					height: image.height() as usize,
+					bytes: image.into_raw().into(),
+				})
+			},
+		)
 	}
 
 	#[cfg(feature = "image-data")]
@@ -212,9 +236,7 @@ impl Clipboard {
 		wait: WaitConfig,
 		exclude_from_history: bool,
 	) -> Result<(), Error> {
-		let mut opts = Options::new();
-		opts.foreground(matches!(wait, WaitConfig::Forever));
-		opts.clipboard(selection.try_into()?);
+		let opts = self.copy_options(selection, wait)?;
 
 		let image = encode_as_png(&image)?;
 
@@ -234,9 +256,12 @@ impl Clipboard {
 		&mut self,
 		selection: LinuxClipboardKind,
 	) -> Result<Vec<PathBuf>, Error> {
-		handle_clipboard_read(selection, paste::MimeType::Specific(MIME_URI), |contents| {
-			Ok(paths_from_uri_list(contents))
-		})
+		handle_clipboard_read(
+			self.seat.as_deref(),
+			selection,
+			paste::MimeType::Specific(MIME_URI),
+			|contents| Ok(paths_from_uri_list(contents)),
+		)
 	}
 
 	pub(crate) fn set_file_list(
@@ -248,9 +273,7 @@ impl Clipboard {
 	) -> Result<(), Error> {
 		let files = paths_to_uri_list(file_list)?;
 
-		let mut opts = Options::new();
-		opts.foreground(matches!(wait, WaitConfig::Forever));
-		opts.clipboard(selection.try_into()?);
+		let opts = self.copy_options(selection, wait)?;
 
 		let mut sources = Vec::with_capacity(if exclude_from_history { 2 } else { 1 });
 		sources.push(MimeSource {
